@@ -1,0 +1,4 @@
+# Copy to .dev.vars for local development (wrangler dev). Never commit .dev.vars.
+APP_PASSCODE=change-me
+RESEND_API_KEY=re_your_key_here
+RESEND_WEBHOOK_SECRET=whsec_your_secret_here
