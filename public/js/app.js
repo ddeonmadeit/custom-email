@@ -86,6 +86,13 @@ const ctx = {
     clearCode();
     showLock('Enter your access code to continue.');
   },
+  onParsed(id, count) {
+    const item = state.items.find((m) => m.id === id);
+    if (item && item.attachmentCount !== count) {
+      item.attachmentCount = count;
+      renderList();
+    }
+  },
   onDraftChange: () => updateDraftHint(),
   lock() {
     clearCode();
@@ -451,7 +458,7 @@ function row(m, isFresh) {
           ${isSent ? html`<span class="pill sent">${icon('plane', 'ico-xs')}Sent</span>` : ''}
           ${mine ? html`<span class="pill">${isSent ? 'from' : 'to'} ${mine}@</span>` : ''}
           ${badStatus ? html`<span class="pill bad">${m.status === 'complained' ? 'Spam report' : 'Bounced'}</span>` : ''}
-          ${m.attachmentCount ? html`<span class="pill">${icon('clip', 'ico-xs')}${m.attachmentCount}</span>` : ''}
+          ${m.attachmentCount ? html`<span class="pill">${icon('clip', 'ico-xs')}${m.attachmentCount > 0 ? m.attachmentCount : ''}</span>` : ''}
         </div>
       </div>
     </button>`.s;
@@ -469,9 +476,7 @@ function emptyState() {
   if (state.folder === 'inbox') {
     return html`<div class="empty"><div class="empty-art">${icon('inbox')}</div>
       <h3>No mail yet</h3>
-      <p>${state.boot?.receiving
-        ? `Anything sent to any address @${state.boot.domain} lands here.`
-        : 'Replies will show up here once receiving is turned on (see the setup guide).'}</p></div>`;
+      <p>Anything sent to any address @${state.boot?.domain || 'your domain'} lands here, attachments and all.</p></div>`;
   }
   return html`<div class="empty"><div class="empty-art">${icon('plane')}</div>
     <h3>Send your first email</h3>

@@ -1,5 +1,5 @@
 {
-  // Cloudflare Workers config. Free plan is enough for personal mail.
+  // Cloudflare Workers config. Everything here fits in the free plan.
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "deonmade-mail",
   "main": "src/worker.js",
@@ -10,17 +10,25 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
   },
-  // Your mail database. Created for you on the first deploy.
+  // Your emails, contacts and settings (free: 5 GB). Created on the first deploy.
   "d1_databases": [{ "binding": "DB", "database_name": "deonmade-mail" }],
+  // Your attachments and received emails, kept for good (free: 5 GB).
+  "durable_objects": {
+    "bindings": [{ "name": "FILES", "class_name": "FileStore" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["FileStore"] }],
+  // Daily tidy-up of attachments that were added to an email but never sent.
+  "triggers": { "crons": ["23 4 * * *"] },
   "vars": {
     "MAIL_DOMAIN": "deonmade.com",
     "DEFAULT_FROM_NAME": "Deon",
     "DEFAULT_LOCAL_PART": "hello",
-    "MAX_ATTACHMENT_MB": "8"
+    "MAX_ATTACHMENT_MB": "25"
   },
   // Secrets (set in the Cloudflare dashboard, never in this file):
   //   APP_PASSCODE           the code you type to unlock the app
   //   RESEND_API_KEY         from resend.com -> API Keys
-  //   RESEND_WEBHOOK_SECRET  from resend.com -> Webhooks (for your inbox)
+  //   RESEND_WEBHOOK_SECRET  optional: Delivered / Bounced labels
+  //   FORWARD_TO             optional: also send a copy of incoming mail to this address
   "observability": { "enabled": true }
 }

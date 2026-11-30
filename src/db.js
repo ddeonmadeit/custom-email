@@ -23,6 +23,7 @@ const SCHEMA = [
     attachments_json TEXT NOT NULL DEFAULT '[]',
     attachment_count INTEGER NOT NULL DEFAULT 0,
     headers_json TEXT,
+    raw_file_id TEXT,
     status TEXT,
     is_read INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
@@ -36,6 +37,17 @@ const SCHEMA = [
     last_used INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS files (
+    id TEXT PRIMARY KEY,
+    shard TEXT NOT NULL,
+    name TEXT NOT NULL,
+    type TEXT,
+    size INTEGER NOT NULL,
+    refs INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'upload',
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_files_refs ON files (refs, created_at)`,
   `CREATE TABLE IF NOT EXISTS auth_failures (ip TEXT NOT NULL, at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS idx_auth_failures ON auth_failures (ip, at)`,
 ];
@@ -45,6 +57,12 @@ let schemaReady = false;
 export async function ensureSchema(db) {
   if (schemaReady) return;
   await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+  // Databases created by the first version of the app lack this column.
+  try {
+    await db.prepare('ALTER TABLE messages ADD COLUMN raw_file_id TEXT').run();
+  } catch {
+    /* already there */
+  }
   schemaReady = true;
 }
 
@@ -87,6 +105,7 @@ export function toMessage(row) {
     attachments: parseList(row.attachments_json),
     messageId: row.message_id || null,
     inReplyTo: row.in_reply_to || null,
+    rawFileId: row.raw_file_id || null,
   };
 }
 
@@ -139,8 +158,8 @@ export async function insertMessage(db, m) {
     .prepare(
       `INSERT INTO messages (id, folder, provider_id, message_id, in_reply_to, mailbox, from_addr, from_name,
         to_json, cc_json, bcc_json, reply_to, subject, text_body, html_body, snippet, attachments_json,
-        attachment_count, headers_json, status, is_read, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        attachment_count, headers_json, raw_file_id, status, is_read, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(provider_id) DO NOTHING`,
     )
     .bind(
@@ -161,8 +180,9 @@ export async function insertMessage(db, m) {
       m.html ?? null,
       m.snippet ?? '',
       JSON.stringify(m.attachments ?? []),
-      (m.attachments ?? []).length,
+      m.attachmentCount ?? (m.attachments ?? []).length,
       m.headers ? JSON.stringify(m.headers) : null,
+      m.rawFileId ?? null,
       m.status ?? null,
       m.read ? 1 : 0,
       m.createdAt ?? Date.now(),
@@ -188,7 +208,7 @@ export async function stats(db) {
   startOfDay.setUTCHours(0, 0, 0, 0);
   const startOfMonth = new Date(startOfDay);
   startOfMonth.setUTCDate(1);
-  const [folders, usage, mailboxes] = await db.batch([
+  const [folders, usage, mailboxes, files] = await db.batch([
     db.prepare(
       `SELECT folder, COUNT(*) AS total, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread
        FROM messages GROUP BY folder`,
@@ -197,13 +217,14 @@ export async function stats(db) {
       .prepare(
         `SELECT SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today,
                 COUNT(*) AS month
-         FROM messages WHERE created_at >= ?`,
+         FROM messages WHERE folder = 'sent' AND created_at >= ?`,
       )
       .bind(startOfDay.getTime(), startOfMonth.getTime()),
     db.prepare(
       `SELECT mailbox, MAX(created_at) AS last FROM messages
        WHERE mailbox IS NOT NULL GROUP BY mailbox ORDER BY last DESC LIMIT 20`,
     ),
+    db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM files WHERE refs > 0`),
   ]);
   const by = Object.fromEntries(folders.results.map((r) => [r.folder, r]));
   return {
@@ -213,7 +234,68 @@ export async function stats(db) {
     today: usage.results[0]?.today ?? 0,
     month: usage.results[0]?.month ?? 0,
     mailboxes: mailboxes.results.map((r) => r.mailbox),
+    files: files.results[0]?.n ?? 0,
+    fileBytes: files.results[0]?.bytes ?? 0,
   };
+}
+
+// Fill in details the server couldn't read from a very large incoming email;
+// the app sends them back after it opens the message.
+export async function updateParsedMeta(db, id, { snippet, text, attachments }) {
+  await db
+    .prepare(
+      `UPDATE messages SET snippet = ?, text_body = COALESCE(NULLIF(text_body, ''), ?),
+         attachments_json = ?, attachment_count = ? WHERE id = ? AND folder = 'inbox'`,
+    )
+    .bind(snippet, text, JSON.stringify(attachments), attachments.length, id)
+    .run();
+}
+
+// ---------- Files ----------
+
+export async function insertFile(db, f) {
+  await db
+    .prepare(
+      `INSERT INTO files (id, shard, name, type, size, refs, kind, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(f.id, f.shard, f.name, f.type ?? null, f.size, f.refs ?? 0, f.kind ?? 'upload', f.createdAt ?? Date.now())
+    .run();
+}
+
+export async function getFile(db, id) {
+  return db.prepare('SELECT * FROM files WHERE id = ?').bind(id).first();
+}
+
+export async function getFiles(db, ids) {
+  if (!ids.length) return [];
+  const { results } = await db
+    .prepare(`SELECT * FROM files WHERE id IN (${ids.map(() => '?').join(',')})`)
+    .bind(...ids)
+    .all();
+  return results;
+}
+
+export async function changeRefs(db, ids, delta) {
+  if (!ids.length) return [];
+  const marks = ids.map(() => '?').join(',');
+  const [, gone] = await db.batch([
+    db.prepare(`UPDATE files SET refs = refs + ? WHERE id IN (${marks})`).bind(delta, ...ids),
+    db.prepare(`SELECT id, shard FROM files WHERE refs <= 0 AND id IN (${marks})`).bind(...ids),
+  ]);
+  return gone.results; // files nothing points at any more
+}
+
+export async function unusedFiles(db, olderThan) {
+  const { results } = await db
+    .prepare('SELECT id, shard FROM files WHERE refs <= 0 AND created_at < ? LIMIT 200')
+    .bind(olderThan)
+    .all();
+  return results;
+}
+
+export async function deleteFileRows(db, ids) {
+  if (!ids.length) return;
+  await db.prepare(`DELETE FROM files WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).run();
 }
 
 export async function touchContacts(db, people) {

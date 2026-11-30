@@ -1,20 +1,26 @@
-// Cloudflare Worker: serves the app (from /public) and its small JSON API.
+// Cloudflare Worker: serves the app (from /public), its JSON API, and receives
+// email for your whole domain through Cloudflare Email Routing.
 //
-//   GET    /api/bootstrap                         settings, counts, setup status
-//   PUT    /api/settings                          save default name/address/signature
-//   GET    /api/messages?folder=&q=&before=       list (all | inbox | sent)
-//   GET    /api/messages/:id                      full message
-//   PATCH  /api/messages/:id                      { read }
-//   DELETE /api/messages/:id
-//   GET    /api/messages/:id/attachments/:attId   download link for a received file
-//   POST   /api/send                              send from anything@yourdomain
-//   GET    /api/contacts                          people you've emailed or heard from
-//   POST   /api/webhooks/resend                   incoming mail + delivery updates
+//   GET    /api/bootstrap                  settings, counts, setup status
+//   PUT    /api/settings                   default name/address/signature
+//   GET    /api/messages?folder=&q=&before= list (all | inbox | sent)
+//   GET    /api/messages/:id               one email
+//   PATCH  /api/messages/:id               { read } or details parsed by the app
+//   DELETE /api/messages/:id               delete (and its files)
+//   POST   /api/files                      upload an attachment (raw bytes)
+//   GET    /api/files/:id                  download a stored file
+//   DELETE /api/files/:id                  drop an attachment that was never sent
+//   POST   /api/send                       send from anything@yourdomain
+//   GET    /api/contacts                   people you've emailed or heard from
+//   POST   /api/webhooks/resend            delivery updates (optional)
+//
+//   email()      every message sent to anything@yourdomain
+//   scheduled()  daily tidy-up of attachments that were never sent
+import PostalMime from 'postal-mime';
 import {
   ensureSchema,
   listMessages,
   getMessage,
-  getByProviderId,
   insertMessage,
   setRead,
   setStatusByProviderId,
@@ -28,8 +34,16 @@ import {
   recordFailure,
   toSummary,
   toMessage,
+  updateParsedMeta,
+  insertFile,
+  getFile,
+  getFiles,
+  changeRefs,
+  unusedFiles,
+  deleteFileRows,
 } from './db.js';
-import { sendEmail, getReceivedEmail, getReceivedAttachment, verifyWebhook } from './resend.js';
+import { sendEmail, verifyWebhook } from './resend.js';
+import { FileStore, shardFor, fileStore, signedFileUrl, verifyFileSignature, isInlineSafe } from './files.js';
 import {
   HttpError,
   json,
@@ -42,14 +56,21 @@ import {
   htmlToText,
   snippetFrom,
   safeEqual,
-  base64Size,
 } from './util.js';
 
+export { FileStore };
+
 const MAX_RECIPIENTS = 50;
-const MAX_ATTACHMENTS = 10;
+const MAX_ATTACHMENTS = 20;
+const FREE_STORAGE_BYTES = 5 * 1024 ** 3;
+// Incoming mail up to this size is read in full on arrival; bigger messages
+// (usually ones with large attachments) are stored as-is and the app fills in
+// the details the first time you open them.
+const FULL_PARSE_BYTES = 512 * 1024;
+const PARTIAL_PARSE_BYTES = 192 * 1024;
 
 const mailDomain = (env) => String(env.MAIL_DOMAIN || 'deonmade.com').trim().toLowerCase();
-const maxAttachmentBytes = (env) => Math.round(Number(env.MAX_ATTACHMENT_MB || 8) * 1024 * 1024);
+const maxAttachmentBytes = (env) => Math.round(Number(env.MAX_ATTACHMENT_MB || 25) * 1024 * 1024);
 
 export default {
   async fetch(request, env, ctx) {
@@ -70,7 +91,9 @@ export default {
 
       const route = matchRoute(request.method, url.pathname);
       if (!route) throw new HttpError(404, 'Not found.');
-      await authorize(request, env);
+      // Resend fetches attachments through short-lived signed links.
+      const signed = route.handler === handleDownload && url.searchParams.has('sig');
+      if (!signed) await authorize(request, env);
       return await route.handler({ request, env, ctx, url, params: route.params });
     } catch (err) {
       if (err instanceof HttpError) {
@@ -79,6 +102,17 @@ export default {
       console.error(err);
       return json({ error: 'Something went wrong. Please try again.' }, 500);
     }
+  },
+
+  async email(message, env, ctx) {
+    await receiveEmail(message, env);
+  },
+
+  async scheduled(event, env, ctx) {
+    await ensureSchema(env.DB);
+    // Attachments added to an email that was never sent are removed after 30 days.
+    const stale = await unusedFiles(env.DB, Date.now() - 30 * 24 * 3600 * 1000);
+    await removeFiles(env, stale);
   },
 };
 
@@ -89,7 +123,9 @@ const ROUTES = [
   ['GET', /^\/api\/messages\/([\w-]{1,64})$/, handleGet],
   ['PATCH', /^\/api\/messages\/([\w-]{1,64})$/, handlePatch],
   ['DELETE', /^\/api\/messages\/([\w-]{1,64})$/, handleDelete],
-  ['GET', /^\/api\/messages\/([\w-]{1,64})\/attachments\/([\w.-]{1,128})$/, handleAttachment],
+  ['POST', /^\/api\/files$/, handleUpload],
+  ['GET', /^\/api\/files\/([\w-]{1,64})$/, handleDownload],
+  ['DELETE', /^\/api\/files\/([\w-]{1,64})$/, handleDiscardFile],
   ['POST', /^\/api\/send$/, handleSend],
   ['GET', /^\/api\/contacts$/, handleContacts],
 ];
@@ -126,9 +162,9 @@ async function authorize(request, env) {
 
 async function readJson(request, maxBytes) {
   const length = Number(request.headers.get('content-length') || 0);
-  if (length > maxBytes) throw new HttpError(413, 'That is too large to send.');
+  if (length > maxBytes) throw new HttpError(413, 'That is too large.');
   const text = await request.text();
-  if (text.length > maxBytes) throw new HttpError(413, 'That is too large to send.');
+  if (text.length > maxBytes) throw new HttpError(413, 'That is too large.');
   try {
     return JSON.parse(text);
   } catch {
@@ -151,12 +187,15 @@ async function handleBootstrap({ env }) {
     settings: defaults(env, prefs),
     stats: counts,
     sending: !!env.RESEND_API_KEY,
-    receiving: !!env.RESEND_WEBHOOK_SECRET,
+    receiving: counts.inbox > 0,
+    deliveryUpdates: !!env.RESEND_WEBHOOK_SECRET,
     limits: {
       maxAttachmentBytes: maxAttachmentBytes(env),
+      maxAttachments: MAX_ATTACHMENTS,
       maxRecipients: MAX_RECIPIENTS,
       dailyFree: Number(env.DAILY_LIMIT || 100),
       monthlyFree: Number(env.MONTHLY_LIMIT || 3000),
+      storageBytes: FREE_STORAGE_BYTES,
     },
   });
 }
@@ -200,39 +239,121 @@ async function handleGet({ env, params }) {
 }
 
 async function handlePatch({ request, env, params }) {
-  const body = await readJson(request, 4096);
+  const body = await readJson(request, 256 * 1024);
   const row = await getMessage(env.DB, params[0]);
   if (!row) throw new HttpError(404, 'That email no longer exists.');
   if ('read' in body) await setRead(env.DB, row.id, !!body.read);
+  if (body.parsed && row.folder === 'inbox') {
+    const p = body.parsed;
+    const attachments = (Array.isArray(p.attachments) ? p.attachments : []).slice(0, 100).map((a) => ({
+      filename: cleanDisplayName(a?.filename, 180) || 'file',
+      size: Number(a?.size) || null,
+      type: String(a?.type || '').slice(0, 120) || null,
+    }));
+    const text = String(p.text || '').slice(0, 100_000);
+    await updateParsedMeta(env.DB, row.id, { snippet: snippetFrom(text), text, attachments });
+  }
   return json({ ok: true });
 }
 
 async function handleDelete({ env, params }) {
-  const removed = await deleteMessage(env.DB, params[0]);
-  if (!removed) throw new HttpError(404, 'That email no longer exists.');
-  return json({ ok: true });
-}
-
-async function handleAttachment({ env, params }) {
   const row = await getMessage(env.DB, params[0]);
-  if (!row) throw new HttpError(404, 'That email no longer exists.');
-  if (row.folder !== 'inbox' || !row.provider_id) {
-    throw new HttpError(404, 'Files you send are not kept on the server. The original is still on your device.');
-  }
-  try {
-    const att = await getReceivedAttachment(env, row.provider_id, params[1]);
-    return json({ url: att.download_url, filename: att.filename, expiresAt: att.expires_at || null });
-  } catch (err) {
-    if (err instanceof HttpError && err.status === 400) {
-      throw new HttpError(404, 'This file has expired on the free plan (received files are kept for 30 days).');
-    }
-    throw err;
-  }
+  if (!row || !(await deleteMessage(env.DB, row.id))) throw new HttpError(404, 'That email no longer exists.');
+  const fileIds = [row.raw_file_id, ...JSON.parse(row.attachments_json || '[]').map((a) => a.id)].filter(Boolean);
+  await releaseFiles(env, fileIds);
+  return json({ ok: true });
 }
 
 async function handleContacts({ env }) {
   return json({ contacts: await listContacts(env.DB) });
 }
+
+// ---------- Files ----------
+
+function cleanFilename(name) {
+  return cleanDisplayName(name, 180).replace(/[/\\]/g, '_') || 'file';
+}
+
+async function handleUpload({ request, env }) {
+  const limit = maxAttachmentBytes(env);
+  const length = Number(request.headers.get('content-length') || 0);
+  if (!request.body) throw new HttpError(400, 'No file was sent.');
+  if (length > limit) {
+    throw new HttpError(413, `Attachments can be up to ${Math.round(limit / 1048576)} MB per email.`);
+  }
+  let name = 'file';
+  try {
+    name = decodeURIComponent(request.headers.get('x-file-name') || 'file');
+  } catch {}
+  const file = {
+    id: crypto.randomUUID(),
+    shard: shardFor(),
+    name: cleanFilename(name),
+    type: (request.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim().slice(0, 120),
+    refs: 0,
+    kind: 'upload',
+  };
+  try {
+    file.size = await fileStore(env, file.shard).put(file.id, request.body, limit);
+  } catch (err) {
+    if (String(err?.message).includes('TOO_LARGE')) {
+      throw new HttpError(413, `Attachments can be up to ${Math.round(limit / 1048576)} MB per email.`);
+    }
+    throw err;
+  }
+  await insertFile(env.DB, file);
+  return json({ file: { id: file.id, filename: file.name, size: file.size, type: file.type } });
+}
+
+async function handleDownload({ env, url, params }) {
+  const id = params[0];
+  if (url.searchParams.has('sig')) {
+    const ok = await verifyFileSignature(env, id, url.searchParams.get('exp'), url.searchParams.get('sig'));
+    if (!ok) throw new HttpError(403, 'This link has expired.');
+  }
+  const file = await getFile(env.DB, id);
+  if (!file) throw new HttpError(404, 'That file no longer exists.');
+  const stream = await fileStore(env, file.shard).get(id);
+  if (!stream) throw new HttpError(404, 'That file no longer exists.');
+  const disposition = isInlineSafe(file.type) ? 'inline' : 'attachment';
+  return new Response(stream, {
+    headers: {
+      'content-type': file.type || 'application/octet-stream',
+      'content-length': String(file.size),
+      'content-disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+      'content-security-policy': "sandbox; default-src 'none'",
+      'x-content-type-options': 'nosniff',
+      'cache-control': 'private, max-age=31536000, immutable',
+    },
+  });
+}
+
+async function handleDiscardFile({ env, params }) {
+  const file = await getFile(env.DB, params[0]);
+  if (file && file.refs <= 0) await removeFiles(env, [file]);
+  return json({ ok: true });
+}
+
+async function removeFiles(env, files) {
+  for (const f of files) {
+    try {
+      await fileStore(env, f.shard).delete(f.id);
+    } catch (err) {
+      console.error('Could not delete file', f.id, err);
+    }
+  }
+  await deleteFileRows(
+    env.DB,
+    files.map((f) => f.id),
+  );
+}
+
+async function releaseFiles(env, ids) {
+  const gone = await changeRefs(env.DB, ids, -1);
+  await removeFiles(env, gone);
+}
+
+// ---------- Sending ----------
 
 function cleanRecipients(list, label) {
   if (list == null) return [];
@@ -241,7 +362,9 @@ function cleanRecipients(list, label) {
   const out = [];
   for (const item of list) {
     const parsed =
-      typeof item === 'string' ? parseAddress(item) : { address: String(item?.address ?? '').trim().toLowerCase(), name: item?.name };
+      typeof item === 'string'
+        ? parseAddress(item)
+        : { address: String(item?.address ?? '').trim().toLowerCase(), name: item?.name };
     if (!isEmail(parsed.address)) {
       throw new HttpError(400, `"${String(parsed.address).slice(0, 80)}" is not a valid email address.`, {
         code: 'bad_recipient',
@@ -255,73 +378,15 @@ function cleanRecipients(list, label) {
   return out;
 }
 
-// The app posts multipart form data: a small "meta" JSON part plus each
-// attachment as its own base64 text part. Parsing it this way (instead of one
-// huge JSON body) keeps CPU time low enough for Cloudflare's free plan.
-async function readSendBody(request, env) {
-  const maxBytes = Math.ceil(maxAttachmentBytes(env) * 1.4) + 1024 * 1024;
-  const type = request.headers.get('content-type') || '';
-  if (!type.startsWith('multipart/form-data')) return readJson(request, maxBytes);
-
-  const length = Number(request.headers.get('content-length') || 0);
-  if (length > maxBytes) throw new HttpError(413, 'That is too large to send.');
-  let form;
-  try {
-    form = await request.formData();
-  } catch {
-    throw new HttpError(400, 'Invalid request.');
-  }
-  let meta;
-  try {
-    meta = JSON.parse(String(form.get('meta') || ''));
-  } catch {
-    throw new HttpError(400, 'Invalid request.');
-  }
-  if (Array.isArray(meta.attachments)) {
-    meta.attachments = meta.attachments.map((a) => {
-      const part = form.get(String(a?.part ?? ''));
-      return { ...a, content: typeof part === 'string' ? part : '' };
-    });
-  }
-  return meta;
-}
-
-function cleanAttachments(list, env) {
-  if (list == null) return [];
-  if (!Array.isArray(list)) throw new HttpError(400, 'Invalid attachments.');
-  if (list.length > MAX_ATTACHMENTS) throw new HttpError(400, `You can attach up to ${MAX_ATTACHMENTS} files.`);
-  let total = 0;
-  const out = list.map((a) => {
-    const content = String(a?.content ?? '');
-    const filename = cleanDisplayName(a?.filename, 180).replace(/[/\\]/g, '_') || 'attachment';
-    if (!content) throw new HttpError(400, `"${filename}" is empty.`);
-    // Base64 never contains quotes or backslashes; this cheap check lets us
-    // splice the content into the outgoing JSON without re-encoding it.
-    if (content.includes('"') || content.includes('\\') || content.includes('\n')) {
-      throw new HttpError(400, `"${filename}" could not be read. Try attaching it again.`);
-    }
-    const size = base64Size(content);
-    total += size;
-    return { filename, content, size, type: String(a?.type ?? '').slice(0, 120) || null };
-  });
-  const limit = maxAttachmentBytes(env);
-  if (total > limit) {
-    throw new HttpError(413, `Attachments are limited to ${Math.round(limit / 1024 / 1024)} MB per email.`);
-  }
-  return out;
-}
-
-async function handleSend({ request, env }) {
-  const body = await readSendBody(request, env);
+async function handleSend({ request, env, url }) {
+  const body = await readJson(request, 512 * 1024);
   const domain = mailDomain(env);
 
   const local = normalizeLocalPart(body.localPart);
   if (!local) {
-    throw new HttpError(
-      400,
-      `Pick a from address: letters, numbers, dots or dashes before @${domain}.`,
-      { code: 'bad_from' },
-    );
+    throw new HttpError(400, `Pick a from address: letters, numbers, dots or dashes before @${domain}.`, {
+      code: 'bad_from',
+    });
   }
   const fromAddr = `${local}@${domain}`;
   const fromName = cleanDisplayName(body.fromName);
@@ -336,8 +401,20 @@ async function handleSend({ request, env }) {
 
   const subject = String(body.subject ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 400);
   const text = String(body.text ?? '').replace(/\r\n?/g, '\n').slice(0, 200_000);
-  const attachments = cleanAttachments(body.attachments, env);
-  if (!subject && !text.trim() && !attachments.length) throw new HttpError(400, 'There is nothing to send.');
+
+  // Attachments were uploaded ahead of time; here they're referenced by id.
+  const fileIds = [...new Set((Array.isArray(body.attachments) ? body.attachments : []).map(String))];
+  if (fileIds.length > MAX_ATTACHMENTS) {
+    throw new HttpError(400, `You can attach up to ${MAX_ATTACHMENTS} files.`);
+  }
+  const found = await getFiles(env.DB, fileIds);
+  const files = fileIds.map((id) => found.find((f) => f.id === id));
+  if (files.some((f) => !f)) throw new HttpError(400, 'An attachment is missing. Remove it and attach it again.');
+  const totalSize = files.reduce((n, f) => n + f.size, 0);
+  if (totalSize > maxAttachmentBytes(env)) {
+    throw new HttpError(413, `Attachments can be up to ${Math.round(maxAttachmentBytes(env) / 1048576)} MB per email.`);
+  }
+  if (!subject && !text.trim() && !files.length) throw new HttpError(400, 'There is nothing to send.');
 
   // A client-made id doubles as an idempotency key: a retried send after a
   // dropped connection will not go out twice.
@@ -371,22 +448,18 @@ async function handleSend({ request, env }) {
   if (cc.length) payload.cc = cc.map((r) => formatAddress(r.name, r.address));
   if (bcc.length) payload.bcc = bcc.map((r) => formatAddress(r.name, r.address));
   if (Object.keys(headers).length) payload.headers = headers;
-  if (!payload.to.length) {
-    // Resend needs a "to"; a Bcc-only send goes "to" yourself, like most mail apps.
-    payload.to = [fromAddr];
+  if (!payload.to.length) payload.to = [fromAddr]; // Bcc-only: "to" yourself, like most mail apps
+  if (files.length) {
+    // Resend downloads each file from a private, expiring link.
+    payload.attachments = await Promise.all(
+      files.map(async (f) => ({ filename: f.name, path: await signedFileUrl(env, url.origin, f.id) })),
+    );
   }
 
-  let requestBody = JSON.stringify(payload);
-  if (attachments.length) {
-    // Splice attachments in as-is (already validated base64) to avoid the CPU
-    // cost of JSON-encoding megabytes of text.
-    const parts = attachments.map((a) => `{"filename":${JSON.stringify(a.filename)},"content":"${a.content}"}`);
-    requestBody = `${requestBody.slice(0, -1)},"attachments":[${parts.join(',')}]}`;
-  }
-
-  const result = await sendEmail(env, requestBody, id);
+  const result = await sendEmail(env, payload, id);
   const now = Date.now();
-  const record = {
+  const attachments = files.map((f) => ({ id: f.id, filename: f.name, size: f.size, type: f.type }));
+  await insertMessage(env.DB, {
     id,
     folder: 'sent',
     providerId: result?.id ?? null,
@@ -400,12 +473,12 @@ async function handleSend({ request, env }) {
     subject,
     text,
     snippet: snippetFrom(text),
-    attachments: attachments.map((a) => ({ filename: a.filename, size: a.size, type: a.type })),
+    attachments,
     status: 'sent',
     read: true,
     createdAt: now,
-  };
-  await insertMessage(env.DB, record);
+  });
+  await changeRefs(env.DB, fileIds, +1);
   await touchContacts(env.DB, [...to, ...cc, ...bcc]);
 
   return json({
@@ -414,12 +487,12 @@ async function handleSend({ request, env }) {
       folder: 'sent',
       mailbox: fromAddr,
       from_addr: fromAddr,
-      from_name: record.fromName,
+      from_name: fromName || null,
       to_json: JSON.stringify(to),
       cc_json: JSON.stringify(cc),
       subject,
-      snippet: record.snippet,
-      attachment_count: record.attachments.length,
+      snippet: snippetFrom(text),
+      attachment_count: attachments.length,
       status: 'sent',
       is_read: 1,
       created_at: now,
@@ -427,7 +500,88 @@ async function handleSend({ request, env }) {
   });
 }
 
-// ---------- Incoming mail & delivery updates (from Resend) ----------
+// ---------- Receiving (Cloudflare Email Routing) ----------
+
+const people = (list) =>
+  (Array.isArray(list) ? list : [])
+    .flatMap((p) => (Array.isArray(p?.group) ? p.group : [p]))
+    .filter((p) => p?.address)
+    .map((p) => ({ address: String(p.address).toLowerCase(), name: cleanDisplayName(p.name) || null }));
+
+async function receiveEmail(message, env) {
+  await ensureSchema(env.DB);
+
+  // Optional safety copy to another inbox you own (e.g. Gmail).
+  if (env.FORWARD_TO) {
+    try {
+      await message.forward(env.FORWARD_TO);
+    } catch (err) {
+      console.error('Backup forward failed', err);
+    }
+  }
+
+  const raw = await new Response(message.raw).arrayBuffer();
+  const size = raw.byteLength;
+  const complete = size <= FULL_PARSE_BYTES;
+
+  let parsed = null;
+  try {
+    parsed = await PostalMime.parse(complete ? raw : raw.slice(0, PARTIAL_PARSE_BYTES));
+  } catch (err) {
+    console.error('Could not read email', err);
+  }
+
+  // Keep the original email exactly as received, attachments and all.
+  const rawFile = { id: crypto.randomUUID(), shard: shardFor(), name: 'message.eml', type: 'message/rfc822', size, refs: 1, kind: 'raw' };
+  await fileStore(env, rawFile.shard).put(rawFile.id, raw);
+  await insertFile(env.DB, rawFile);
+
+  const from =
+    people([parsed?.from])[0] || { ...parseAddress(message.headers.get('from') || message.from), name: null };
+  const to = people(parsed?.to);
+  const cc = people(parsed?.cc);
+  const text = (parsed?.text || htmlToText(parsed?.html || '')).slice(0, 100_000);
+  const contentType = message.headers.get('content-type') || '';
+
+  let attachments = [];
+  let attachmentCount = 0;
+  if (complete && parsed) {
+    attachments = parsed.attachments
+      .filter((a) => !(a.disposition === 'inline' && a.contentId))
+      .map((a) => ({ filename: a.filename || 'file', size: a.content?.byteLength ?? null, type: a.mimeType || null }));
+    attachmentCount = attachments.length;
+  } else if (/multipart\/mixed/i.test(contentType)) {
+    attachmentCount = -1; // has files; the app lists them when you open it
+  }
+
+  await insertMessage(env.DB, {
+    id: crypto.randomUUID(),
+    folder: 'inbox',
+    messageId: parsed?.messageId || message.headers.get('message-id') || null,
+    inReplyTo: parsed?.inReplyTo || message.headers.get('in-reply-to') || null,
+    mailbox: String(message.to || '').toLowerCase() || to[0]?.address || null,
+    fromAddr: from.address,
+    fromName: from.name,
+    to,
+    cc,
+    bcc: [],
+    replyTo: people(parsed?.replyTo)[0]?.address || null,
+    subject: String(parsed?.subject ?? message.headers.get('subject') ?? '').slice(0, 998),
+    text,
+    html: null,
+    snippet: snippetFrom(text),
+    attachments,
+    attachmentCount,
+    headers: parsed?.references ? { references: String(parsed.references).slice(0, 4000) } : null,
+    rawFileId: rawFile.id,
+    status: null,
+    read: false,
+    createdAt: Date.now(),
+  });
+  await touchContacts(env.DB, [from]);
+}
+
+// ---------- Delivery updates from Resend (optional) ----------
 
 const STATUS_EVENTS = {
   'email.delivered': 'delivered',
@@ -447,77 +601,8 @@ async function handleWebhook(request, env) {
     throw new HttpError(400, 'Invalid JSON.');
   }
   const data = event?.data || {};
-  if (event?.type === 'email.received') {
-    await storeIncoming(env, data);
-  } else if (STATUS_EVENTS[event?.type] && data.email_id) {
+  if (STATUS_EVENTS[event?.type] && data.email_id) {
     await setStatusByProviderId(env.DB, data.email_id, STATUS_EVENTS[event.type]);
   }
   return json({ ok: true });
-}
-
-function headerValue(headers, name) {
-  if (!headers || typeof headers !== 'object') return null;
-  const key = Object.keys(headers).find((k) => k.toLowerCase() === name);
-  if (!key) return null;
-  const v = headers[key];
-  return Array.isArray(v) ? v.join(' ') : v == null ? null : String(v);
-}
-
-async function storeIncoming(env, data) {
-  if (!data.email_id) return;
-  if (await getByProviderId(env.DB, data.email_id)) return; // already saved (webhook retry)
-
-  const email = await getReceivedEmail(env, data.email_id);
-  const domain = mailDomain(env);
-
-  const toList = (email.to || data.to || []).map(parseAddress);
-  const ccList = (email.cc || data.cc || []).map(parseAddress);
-  const candidates = [...(email.received_for || data.received_for || []).map(parseAddress), ...toList, ...ccList];
-  const mailbox =
-    candidates.find((p) => p.address.endsWith(`@${domain}`))?.address || candidates[0]?.address || null;
-
-  const fromHeader = headerValue(email.headers, 'from');
-  const fromParsed = parseAddress(fromHeader || email.from || data.from || '');
-  const fromAddr = parseAddress(email.from || data.from || '').address || fromParsed.address;
-
-  let html = typeof email.html === 'string' ? email.html : null;
-  if (html && html.length > 1_200_000) {
-    // Very large inline images would not fit in one database row.
-    html = html.replace(/src=(["'])data:[^"']{5000,}\1/gi, 'src=""');
-    if (html.length > 1_200_000) html = null;
-  }
-  const text = typeof email.text === 'string' && email.text.trim() ? email.text : htmlToText(html || '');
-
-  const attachments = (email.attachments || [])
-    .filter((a) => !(a.content_disposition === 'inline' && a.content_id))
-    .map((a) => ({ id: a.id, filename: a.filename || 'file', size: a.size ?? null, type: a.content_type || null }));
-
-  const replyTo = Array.isArray(email.reply_to) ? email.reply_to[0] : email.reply_to;
-  const references = headerValue(email.headers, 'references');
-  const created = Date.parse(email.created_at || data.created_at || '') || Date.now();
-
-  await insertMessage(env.DB, {
-    id: crypto.randomUUID(),
-    folder: 'inbox',
-    providerId: data.email_id,
-    messageId: email.message_id || data.message_id || null,
-    inReplyTo: headerValue(email.headers, 'in-reply-to'),
-    mailbox,
-    fromAddr,
-    fromName: cleanDisplayName(fromParsed.name) || null,
-    to: toList.map((p) => ({ address: p.address, name: p.name })),
-    cc: ccList.map((p) => ({ address: p.address, name: p.name })),
-    bcc: [],
-    replyTo: replyTo ? parseAddress(replyTo).address : null,
-    subject: String(email.subject ?? data.subject ?? '').slice(0, 998),
-    text: text.slice(0, 500_000),
-    html,
-    snippet: snippetFrom(text),
-    attachments,
-    headers: references ? { references: references.slice(0, 4000) } : null,
-    status: null,
-    read: false,
-    createdAt: created,
-  });
-  await touchContacts(env.DB, [{ address: fromAddr, name: cleanDisplayName(fromParsed.name) || null }]);
 }

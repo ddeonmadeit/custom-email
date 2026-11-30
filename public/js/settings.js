@@ -5,6 +5,10 @@ import { localOf } from './compose.js';
 
 export function openSettings(ctx) {
   const { domain, settings, stats = {}, limits = {}, sending, receiving } = ctx.boot;
+  const gb = (bytes) =>
+    bytes >= 1024 ** 3
+      ? `${+(bytes / 1024 ** 3).toFixed(2)} GB`
+      : `${+(bytes / 1024 ** 2).toFixed(bytes < 10 * 1024 ** 2 ? 1 : 0)} MB`;
   const pct = (n, of) => `${Math.min(100, Math.round(((n || 0) / (of || 1)) * 100))}%`;
   const num = (n) => Number(n || 0).toLocaleString();
   const addresses = [...new Set((stats.mailboxes || []).map((a) => localOf(a, domain)).filter(Boolean))];
@@ -40,22 +44,28 @@ export function openSettings(ctx) {
               <div class="group-foot">Everything you send and receive, from every address, stays together in this one app.</div>`
           : ''}
 
-        <div class="group-title">Free plan usage</div>
+        <div class="group-title">Sending (free plan)</div>
         <div class="group">
-          <div class="cell"><span class="k">Today</span><span class="v">${num(stats.today)} of ${num(limits.dailyFree)}</span></div>
+          <div class="cell"><span class="k">Sent today</span><span class="v">${num(stats.today)} of ${num(limits.dailyFree)}</span></div>
           <div class="meter"><span style="width:${pct(stats.today, limits.dailyFree)}"></span></div>
           <div class="cell"><span class="k">This month</span><span class="v">${num(stats.month)} of ${num(limits.monthlyFree)}</span></div>
           <div class="meter"><span style="width:${pct(stats.month, limits.monthlyFree)}"></span></div>
-          <div class="cell"><span class="k">Emails stored</span><span class="v">${num((stats.inbox || 0) + (stats.sent || 0))}</span></div>
         </div>
-        <div class="group-foot">Usage counts emails sent and received (UTC days). Storage is free up to 5 GB, which is
-          hundreds of thousands of emails.</div>
+        <div class="group-foot">Receiving is unlimited. Sending allowance resets every day (UTC).</div>
+
+        <div class="group-title">Storage (free)</div>
+        <div class="group">
+          <div class="cell"><span class="k">Emails</span><span class="v">${num((stats.inbox || 0) + (stats.sent || 0))}</span></div>
+          <div class="cell"><span class="k">Attachments</span><span class="v">${gb(stats.fileBytes || 0)} of ${gb(limits.storageBytes || 5 * 1024 ** 3)}</span></div>
+          <div class="meter"><span style="width:${pct(stats.fileBytes, limits.storageBytes)}"></span></div>
+        </div>
+        <div class="group-foot">Every email and attachment you send or receive is kept until you delete it.</div>
 
         <div class="group-title">Connection</div>
         <div class="group">
           <div class="cell"><span class="k">Domain</span><span class="v">${domain}</span></div>
           <div class="cell"><span class="k">Sending</span><span class="v">${sending ? 'On' : 'Not set up'}</span></div>
-          <div class="cell"><span class="k">Receiving replies</span><span class="v">${receiving ? 'On' : 'Not set up'}</span></div>
+          <div class="cell"><span class="k">Receiving</span><span class="v">${receiving ? 'On' : 'Waiting for first email'}</span></div>
         </div>
 
         <div class="group-title">&nbsp;</div>

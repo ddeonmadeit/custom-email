@@ -1,4 +1,5 @@
-// Thin wrapper around the Resend REST API (https://resend.com/docs).
+// Thin wrapper around the Resend REST API (https://resend.com/docs), used for
+// sending. Incoming mail arrives through Cloudflare Email Routing instead.
 import { HttpError, base64ToBytes } from './util.js';
 
 function apiBase(env) {
@@ -46,17 +47,6 @@ export function sendEmail(env, payload, idempotencyKey) {
     body: payload,
     headers: idempotencyKey ? { 'idempotency-key': idempotencyKey } : {},
   });
-}
-
-export function getReceivedEmail(env, emailId) {
-  return call(env, `/emails/receiving/${encodeURIComponent(emailId)}`);
-}
-
-export function getReceivedAttachment(env, emailId, attachmentId) {
-  return call(
-    env,
-    `/emails/receiving/${encodeURIComponent(emailId)}/attachments/${encodeURIComponent(attachmentId)}`,
-  );
 }
 
 // Resend signs webhooks with Svix: HMAC-SHA256 over "id.timestamp.body",

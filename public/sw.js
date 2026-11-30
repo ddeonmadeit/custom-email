@@ -1,6 +1,6 @@
 // Offline support: the app shell is cached so it opens instantly, even with
 // no signal. Mail data (/api) always comes from the network.
-const CACHE = 'mail-shell-v1';
+const CACHE = 'mail-shell-v2';
 const SHELL = [
   '/',
   '/styles.css',
@@ -10,6 +10,8 @@ const SHELL = [
   '/js/compose.js',
   '/js/message.js',
   '/js/settings.js',
+  '/js/viewer.js',
+  '/vendor/postal-mime.js',
   '/manifest.webmanifest',
   '/icons/icon.svg',
   '/icons/icon-192.png',

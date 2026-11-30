@@ -2,14 +2,18 @@
   "name": "deonmade-mail",
   "version": "1.0.0",
   "private": true,
-  "description": "A clean, installable email app that sends from anything@deonmade.com",
+  "description": "A clean, installable email app that sends and receives as anything@deonmade.com",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "vendor": "esbuild node_modules/postal-mime/dist/esm/postal-mime.js --bundle --format=esm --minify --target=es2020 --legal-comments=inline --outfile=public/vendor/postal-mime.js"
   },
   "devDependencies": {
     "wrangler": "^4.160.0"
+  },
+  "dependencies": {
+    "postal-mime": "4.2.1"
   }
 }

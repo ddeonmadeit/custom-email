@@ -17,7 +17,7 @@ import {
   debounce,
   fullTime,
 } from './ui.js';
-import { api, store } from './api.js';
+import { api, store, uploadFile } from './api.js';
 
 const DRAFT_KEY = 'mail.draft';
 const EMAIL_RE = /^[^\s@<>(),;:"[\]\\]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
@@ -47,19 +47,10 @@ function parseRecipients(text) {
   return out;
 }
 
-function toBase64(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
-  });
-}
-
 // Big phone photos are resized (max 2560px) so they send fast and fit.
-async function maybeShrinkImage(file) {
+async function maybeShrinkImage(file, name = file.name) {
   if (!/^image\/(jpeg|heic|heif|webp)$/i.test(file.type) || file.size < 1.5 * 1024 * 1024) {
-    return { blob: file, name: file.name };
+    return { blob: file, name };
   }
   try {
     const bmp = await createImageBitmap(file);
@@ -70,10 +61,10 @@ async function maybeShrinkImage(file) {
     canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
     bmp.close?.();
     const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
-    if (!blob || blob.size >= file.size) return { blob: file, name: file.name };
-    return { blob, name: file.name.replace(/\.[^.]+$/, '') + '.jpg' };
+    if (!blob || blob.size >= file.size) return { blob: file, name };
+    return { blob, name: name.replace(/\.[^.]+$/, '') + '.jpg' };
   } catch {
-    return { blob: file, name: file.name };
+    return { blob: file, name };
   }
 }
 
@@ -106,7 +97,17 @@ export function openCompose(ctx, init = {}) {
     subject: base.subject || '',
     text: draft ? draft.text : defaultText,
     replyToId: base.replyToId || null,
-    attachments: [],
+    // Files already stored (a saved draft, or "Send Again" / "Forward" of a sent email).
+    attachments: (base.attachments || []).map((a) => ({
+      key: crypto.randomUUID(),
+      fileId: a.id,
+      filename: a.filename,
+      type: a.type,
+      size: a.size,
+      status: 'done',
+      owned: !!a.owned,
+      thumb: null,
+    })),
     sending: false,
   };
 
@@ -456,69 +457,107 @@ export function openCompose(ctx, init = {}) {
   });
 
   // ---------- Attachments ----------
+  // Files upload in the background as soon as you add them, so Send is
+  // instant. Each one is stored for good once the email goes out.
 
-  const limit = limits?.maxAttachmentBytes || 8 * 1024 * 1024;
-  const totalSize = () => s.attachments.reduce((n, a) => n + a.size, 0);
+  const limit = limits?.maxAttachmentBytes || 25 * 1024 * 1024;
+  const maxFiles = limits?.maxAttachments || 20;
+  const totalSize = () => s.attachments.reduce((n, a) => n + (a.size || 0), 0);
 
   q('[data-act="attach"]').addEventListener('click', () => fileInput.click());
   fileInput.addEventListener('change', async () => {
     const files = [...fileInput.files];
     fileInput.value = '';
-    for (const file of files) await addFile(file);
+    for (const file of files) await addFile(file, file.name);
   });
 
-  async function addFile(file) {
-    if (s.attachments.length >= 10) return toast('You can attach up to 10 files.', { error: true });
-    hintEl.textContent = 'Adding…';
-    const { blob, name } = await maybeShrinkImage(file);
+  async function addFile(file, filename) {
+    if (s.attachments.length >= maxFiles) return toast(`You can attach up to ${maxFiles} files.`, { error: true });
+    const { blob, name } = await maybeShrinkImage(file, filename);
     if (totalSize() + blob.size > limit) {
-      renderAtts();
       return toast(`Attachments can be up to ${Math.round(limit / 1048576)} MB per email.`, { error: true });
     }
-    let content;
-    try {
-      content = await toBase64(blob);
-    } catch {
-      renderAtts();
-      return toast(`Couldn't read ${name}.`, { error: true });
-    }
-    s.attachments.push({
-      id: crypto.randomUUID(),
+    const att = {
+      key: crypto.randomUUID(),
+      fileId: null,
       filename: name || 'file',
       type: blob.type || '',
       size: blob.size,
-      content,
+      status: 'uploading',
+      progress: 0,
+      owned: true,
+      blob,
       thumb: /^image\//.test(blob.type) ? URL.createObjectURL(blob) : null,
-    });
+    };
+    s.attachments.push(att);
     haptic();
     renderAtts();
+    startUpload(att);
     update();
+  }
+
+  function startUpload(att) {
+    att.status = 'uploading';
+    att.progress = 0;
+    const job = uploadFile(att.blob, att.filename, (p) => {
+      att.progress = p;
+      const node = attsEl.querySelector(`[data-key="${att.key}"]`);
+      node?.style.setProperty('--p', String(Math.round(p * 100)));
+    });
+    att.abort = job.abort;
+    att.done = job.promise
+      .then((file) => {
+        att.fileId = file.id;
+        att.status = 'done';
+        att.blob = null;
+      })
+      .catch((err) => {
+        if (err?.name === 'AbortError') return;
+        att.status = 'error';
+        att.error = err.message;
+        toast(err.message, { error: true });
+      })
+      .finally(() => {
+        renderAtts();
+        update();
+      });
   }
 
   function renderAtts() {
     attsEl.innerHTML = s.attachments
       .map(
-        (a) => html`<div class="att" data-id="${a.id}">
+        (a) => html`<div class="att ${a.status}" data-key="${a.key}" style="--p:${Math.round((a.progress || 0) * 100)}">
           <div class="att-thumb" ${a.thumb ? html`style="background-image:url('${a.thumb}')"` : ''}>${a.thumb ? '' : fileExt(a.filename)}</div>
-          <div class="att-info"><div class="att-name">${a.filename}</div><div class="att-size">${fileSize(a.size)}</div></div>
+          <div class="att-info"><div class="att-name">${a.filename}</div>
+            <div class="att-size">${a.status === 'error' ? 'Tap to retry' : a.status === 'uploading' ? 'Uploading…' : fileSize(a.size)}</div></div>
           <button type="button" class="att-x" aria-label="Remove ${a.filename}">${icon('x', 'ico-sm')}</button>
         </div>`.s,
       )
       .join('');
-    hintEl.textContent = s.attachments.length
-      ? `${fileSize(totalSize())} of ${Math.round(limit / 1048576)} MB`
-      : '';
+    hintEl.textContent = s.attachments.length ? `${fileSize(totalSize())} of ${Math.round(limit / 1048576)} MB` : '';
+  }
+
+  function discard(att) {
+    att.abort?.();
+    if (att.thumb) URL.revokeObjectURL(att.thumb);
+    // Files uploaded here and never sent are removed straight away.
+    if (att.owned && att.fileId) api(`/api/files/${att.fileId}`, { method: 'DELETE' }).catch(() => {});
   }
 
   attsEl.addEventListener('click', (e) => {
-    const x = e.target.closest('.att-x');
-    if (!x) return;
-    const id = x.closest('.att').dataset.id;
-    const att = s.attachments.find((a) => a.id === id);
-    if (att?.thumb) URL.revokeObjectURL(att.thumb);
-    s.attachments = s.attachments.filter((a) => a.id !== id);
-    renderAtts();
-    update();
+    const node = e.target.closest('.att');
+    if (!node) return;
+    const att = s.attachments.find((a) => a.key === node.dataset.key);
+    if (!att) return;
+    if (e.target.closest('.att-x')) {
+      discard(att);
+      s.attachments = s.attachments.filter((a) => a !== att);
+      renderAtts();
+      update();
+    } else if (att.status === 'error' && att.blob) {
+      startUpload(att);
+      renderAtts();
+    }
   });
 
   // ---------- Drafts ----------
@@ -528,9 +567,11 @@ export function openCompose(ctx, init = {}) {
   const snapshot = () =>
     JSON.stringify([s.to, s.cc, s.bcc, s.localPart, s.fromName.trim(), s.subject.trim(), s.text.trim()]);
   const initialSnapshot = snapshot();
+  const initialFiles = s.attachments.map((a) => a.fileId).join();
   const isDirty = () =>
     snapshot() !== initialSnapshot ||
-    s.attachments.length > 0 ||
+    s.attachments.map((a) => a.fileId).join() !== initialFiles ||
+    s.attachments.some((a) => a.status !== 'done') ||
     Object.values(fields).some((f) => f.input.value.trim());
 
   const saveDraftNow = () => {
@@ -544,6 +585,9 @@ export function openCompose(ctx, init = {}) {
       subject: s.subject,
       text: s.text,
       replyToId: s.replyToId,
+      attachments: s.attachments
+        .filter((a) => a.status === 'done')
+        .map((a) => ({ id: a.fileId, filename: a.filename, type: a.type, size: a.size, owned: a.owned })),
       savedAt: Date.now(),
     });
   };
@@ -588,26 +632,32 @@ export function openCompose(ctx, init = {}) {
     sendBtn.innerHTML = '<div class="spinner"></div>';
     document.activeElement?.blur?.();
 
-    const form = new FormData();
-    form.append(
-      'meta',
-      JSON.stringify({
-        clientId: s.clientId,
-        localPart: s.localPart,
-        fromName: s.fromName.trim(),
-        to: s.to,
-        cc: s.cc,
-        bcc: s.bcc,
-        subject: s.subject.trim(),
-        text: s.text.replace(/\s+$/, ''),
-        replyToId: s.replyToId,
-        attachments: s.attachments.map((a, i) => ({ filename: a.filename, type: a.type, part: `a${i}` })),
-      }),
-    );
-    s.attachments.forEach((a, i) => form.append(`a${i}`, a.content));
+    // Let any files still uploading finish first.
+    await Promise.all(s.attachments.map((a) => a.done).filter(Boolean));
+    const failed = s.attachments.find((a) => a.status !== 'done');
+    if (failed) {
+      s.sending = false;
+      sendBtn.innerHTML = icon('send').s;
+      update();
+      shake(attsEl);
+      return toast(`"${failed.filename}" didn't upload. Tap it to retry, or remove it.`, { error: true });
+    }
+
+    const body = {
+      clientId: s.clientId,
+      localPart: s.localPart,
+      fromName: s.fromName.trim(),
+      to: s.to,
+      cc: s.cc,
+      bcc: s.bcc,
+      subject: s.subject.trim(),
+      text: s.text.replace(/\s+$/, ''),
+      replyToId: s.replyToId,
+      attachments: s.attachments.map((a) => a.fileId),
+    };
 
     try {
-      const { message } = await api('/api/send', { method: 'POST', body: form });
+      const { message } = await api('/api/send', { method: 'POST', body });
       store.remove(DRAFT_KEY);
       sendBtn.innerHTML = icon('send').s;
       sendBtn.classList.add('launch');
@@ -665,6 +715,7 @@ export function openCompose(ctx, init = {}) {
         ],
       });
       if (choice === 'delete') {
+        s.attachments.forEach(discard);
         store.remove(DRAFT_KEY);
         return true;
       }
@@ -684,6 +735,10 @@ export function openCompose(ctx, init = {}) {
   focusTarget.focus({ preventScroll: true });
   if (focusTarget === bodyInput) bodyInput.setSelectionRange(0, 0);
   requestAnimationFrame(grow);
+  renderAtts();
+  (async () => {
+    for (const f of init.files || []) await addFile(f.blob, f.filename);
+  })();
   update();
   return sheet;
 }
